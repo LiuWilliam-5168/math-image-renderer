@@ -1,0 +1,156 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<script>
+window.MathJax = {
+  startup: { typeset: false },
+  // Drop the extensions that hide mistakes, so bad LaTeX is reported to the user.
+  tex: { packages: { '[-]': ['noerrors', 'noundefined'] } },
+  // Every glyph is an explicit path, so each SVG stands alone.
+  svg: { fontCache: 'none' },
+  options: { enableMenu: false, enableAssistiveMml: false }
+};
+</script>
+<script src="mathjax/tex-svg-full.js"></script>
+<script>
+const EM_POINTS = 24;      // font size of the equation when pasted
+const SCALE = 4;           // pixels per point
+const PADDING_EM = 0.5;
+const MAX_SIDE = 16384;    // longest allowed image side, in pixels
+const X_HEIGHT_EM = 0.442; // MathJax expresses widths in ex of its TeX font
+
+// Rules MathJax normally puts in the page; a standalone SVG has to carry them.
+const SVG_CSS = [
+  '[data-frame],[data-line]{stroke-width:70px;fill:none}',
+  '.mjx-dashed{stroke-dasharray:140}',
+  '.mjx-dotted{stroke-linecap:round;stroke-dasharray:0,140}',
+  'g[data-mml-node="mtable"]>g>svg{overflow:visible}'
+].join('');
+
+const DELIMITERS = [['$$', '$$'], ['\\[', '\\]'], ['\\(', '\\)'], ['$', '$']];
+
+/** Removes one pair of delimiters that encloses the whole input. */
+function stripDelimiters(source) {
+  const tex = source.trim();
+  for (const [open, close] of DELIMITERS) {
+    if (tex.length < open.length + close.length) continue;
+    if (!tex.startsWith(open) || !tex.endsWith(close)) continue;
+    const inner = tex.slice(open.length, tex.length - close.length);
+    // "$a$ and $b$" is not one enclosed formula, and "\$" is a literal dollar.
+    if (/(^|[^\\])(\\\\)*\$/.test(inner) || /(^|[^\\])(\\\\)*\\$/.test(inner)) continue;
+    return inner.trim();
+  }
+  return tex;
+}
+
+/** True if "&" or "\\" appears outside every brace group and environment. */
+function hasTopLevelAlignment(tex) {
+  let depth = 0;
+  const token = /%[^\n]*|\\begin\s*\{[^}]*\}|\\end\s*\{[^}]*\}|\\[a-zA-Z]+|\\[\s\S]|[{}&]/g;
+  for (const [t] of tex.matchAll(token)) {
+    if (t === '{' || t.startsWith('\\begin')) depth++;
+    else if (t === '}' || t.startsWith('\\end')) depth--;
+    else if ((t === '&' || t === '\\\\') && depth === 0) return true;
+  }
+  return false;
+}
+
+/** Accepts bare multi-line input such as "a &= b \\ c &= d", as Manim's MathTex does. */
+function normalize(source) {
+  const tex = stripDelimiters(source);
+  return hasTopLevelAlignment(tex) ? `\\begin{align*}${tex}\n\\end{align*}` : tex;
+}
+
+/** Size of the equation in em, or null if MathJax gave none. */
+function measure(svg) {
+  const width = svg.getAttribute('width') || '';
+  if (!width.endsWith('%') && svg.viewBox.baseVal) {
+    const box = svg.viewBox.baseVal;
+    return { width: box.width / 1000, height: box.height / 1000 };
+  }
+  // Numbered equations stretch to the page; use the narrowest width that fits them.
+  const height = parseFloat(svg.getAttribute('height')) * X_HEIGHT_EM;
+  const minWidth = parseFloat(svg.style.minWidth) * X_HEIGHT_EM;
+  return minWidth && height ? { width: minWidth, height } : null;
+}
+
+async function draw(source, textColor, background) {
+  const tex = normalize(source);
+  if (!tex) return { empty: true };
+
+  MathJax.texReset(); // otherwise a \label is "multiply defined" on the next render
+  let svg;
+  try {
+    svg = (await MathJax.tex2svgPromise(tex, { display: true })).querySelector('svg');
+  } finally {
+    // Definitions outlive a render, so rebuild MathJax to forget them.
+    if (/\\(re)?new|\\(def|let|DeclareMathOperator|require)\b/.test(tex)) {
+      MathJax.startup.getComponents();
+    }
+  }
+
+  const failed = svg.querySelector('[data-mjx-error]');
+  if (failed) return { error: failed.getAttribute('data-mjx-error') };
+
+  // Input such as a lone comment or space is valid but leaves nothing to draw.
+  if (!svg.querySelector('path, rect, line, text, ellipse, polygon')) return { empty: true };
+  // MathJax hard-codes \rule as black, which would vanish on a black background.
+  for (const rule of svg.querySelectorAll('[data-mml-node="mspace"] > rect[fill="black"]')) {
+    rule.setAttribute('fill', 'currentColor');
+  }
+
+  const size = measure(svg);
+  if (!size || !(size.width > 0) || !(size.height > 0)) return { empty: true };
+
+  const fullWidth = size.width + 2 * PADDING_EM;
+  const fullHeight = size.height + 2 * PADDING_EM;
+  const pixelsPerEm = Math.min(EM_POINTS * SCALE, MAX_SIDE / Math.max(fullWidth, fullHeight));
+  const padding = PADDING_EM * pixelsPerEm;
+
+  svg.setAttribute('width', size.width * pixelsPerEm);
+  svg.setAttribute('height', size.height * pixelsPerEm);
+  svg.style.minWidth = '';
+  svg.style.color = textColor;
+  svg.style.overflow = 'visible';
+  const style = document.createElementNS('http://www.w3.org/2000/svg', 'style');
+  style.textContent = SVG_CSS;
+  svg.prepend(style);
+
+  // Widen the SVG viewport by the padding so strokes past the edge are not cut off.
+  const outer = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+  outer.setAttribute('width', fullWidth * pixelsPerEm);
+  outer.setAttribute('height', fullHeight * pixelsPerEm);
+  svg.setAttribute('x', padding);
+  svg.setAttribute('y', padding);
+  outer.append(svg);
+
+  const image = new Image();
+  image.src = 'data:image/svg+xml;charset=utf-8,' +
+    encodeURIComponent(new XMLSerializer().serializeToString(outer));
+  await image.decode();
+
+  const canvas = document.createElement('canvas');
+  canvas.width = Math.ceil(fullWidth * pixelsPerEm);
+  canvas.height = Math.ceil(fullHeight * pixelsPerEm);
+  const context = canvas.getContext('2d');
+  if (background) {
+    context.fillStyle = background;
+    context.fillRect(0, 0, canvas.width, canvas.height);
+  }
+  context.drawImage(image, 0, 0);
+  return { png: canvas.toDataURL('image/png').split(',')[1], scale: SCALE };
+}
+
+// MathJax keeps state between calls, so renders run one at a time.
+let queue = Promise.resolve();
+function renderEquation(source, textColor, background) {
+  const result = queue.then(() => MathJax.startup.promise)
+    .then(() => draw(source, textColor, background));
+  queue = result.catch(() => {});
+  return result;
+}
+</script>
+</head>
+<body></body>
+</html>
